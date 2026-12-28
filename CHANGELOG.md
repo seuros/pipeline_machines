@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/seuros/pipeline_machines/compare/pipeline_machines/v0.6.1...pipeline_machines/v0.6.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* dispatch jobs in one pass ([35cacdd](https://github.com/seuros/pipeline_machines/commit/35cacdd80086eb24c6617ee1601596239e52f51e))
+
 ## [0.6.1](https://github.com/seuros/pipeline_machines/compare/pipeline_machines/v0.6.0...pipeline_machines/v0.6.1) (2026-11-16)
 
 
