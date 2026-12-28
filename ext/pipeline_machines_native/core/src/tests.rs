@@ -136,6 +136,45 @@ fn fan_out_is_all_lanes_or_none() {
 }
 
 #[test]
+fn fan_out_distinguishes_lanes_sharing_a_bit_and_checks_in_order() {
+    let mut stage = stage::<129, 4>();
+    let mut out = [JobId::default(); 4];
+    for (lanes, reason) in [
+        ([64, 0, 64, 129], Refusal::RepeatedLane),
+        ([0, 64, 129, 64], Refusal::UnknownLane),
+    ] {
+        refuses(&mut stage, reason, |s| s.fan_out(&lanes, 1, &mut out));
+        assert_eq!(out, [JobId::default(); 4]);
+    }
+    assert_eq!(stage.fan_out(&[128, 64, 0], 2, &mut out), Ok(3));
+    for i in [2, 1, 0] {
+        assert_eq!(dispatched(&mut stage).id(), out[i]);
+    }
+    assert_eq!(stage.fan_out(&[1], 3, &mut out[3..]), Ok(1));
+    let before = out;
+    refuses(&mut stage, Refusal::Full, |s| s.fan_out(&[1], 4, &mut out));
+    assert_eq!(out, before);
+    refuses(&mut stage, Refusal::UnknownLane, |s| {
+        s.fan_out(&[129], 4, &mut [])
+    });
+}
+
+#[test]
+fn reusing_an_earlier_slot_preserves_fifo_and_the_partial_burst() {
+    let mut stage = weighted::<3>(3);
+    let hole = stage.submit(0, 0).expect("room");
+    let oldest = stage.submit(0, 1).expect("room");
+    let other = stage.submit(1, 2).expect("room");
+    assert_eq!(stage.cancel(hole), Ok(Cancellation::Cancelled));
+    assert!(stage.reap(hole).is_ok());
+    let newest = stage.submit(0, 3).expect("room");
+    assert_eq!(dispatched(&mut stage).id(), oldest);
+    assert_eq!(stage.state(newest), Some(State::Queued));
+    assert_eq!(dispatched(&mut stage).id(), newest);
+    assert_eq!(dispatched(&mut stage).id(), other);
+}
+
+#[test]
 fn join_waits_for_all_and_refuses_what_it_does_not_hold() {
     let mut stage = stage::<2, 3>();
     let mut ids = [JobId::default(); 2];

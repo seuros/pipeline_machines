@@ -8,7 +8,7 @@ extern crate std;
 mod refusal;
 mod types;
 
-use core::num::NonZeroU32;
+use core::{cell::Cell, num::NonZeroU32};
 
 use periscope_machines::{Issuer, scoped};
 use priority_machines::{Deactivation, Lane, Ready, WeightedRoundRobin};
@@ -147,12 +147,22 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// (2^48 - 1) ids of the stage's scope have been issued. A refused
     /// submission consumes no id.
     pub fn submit(&mut self, lane: usize, payload: T) -> Result<JobId, Refusal> {
-        // A fan-out to one lane checks the same reasons in the same order;
-        // its buffer of one is never undersized.
-        let mut out = [JobId::default()];
-        self.fan_out(&[lane], payload, &mut out)?;
-        let [id] = out;
-        Ok(id)
+        if self.draining {
+            return Err(Refusal::Draining);
+        }
+        let lane = lane_of(lane)?;
+        // No batch to roll back: borrow one vacancy before spending an id.
+        let slot = self
+            .jobs
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Refusal::Full)?;
+        let key = match self.issuer.issue() {
+            Ok(key) => key,
+            Err(periscope_machines::Refusal::Exhausted) => return Err(Refusal::Exhausted),
+        };
+        *slot = Some(Job::queued(key, lane, payload));
+        Ok(JobId(key))
     }
 
     /// Submit the same descriptor to each of `lanes`, all of them or none.
@@ -180,18 +190,33 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
         if self.draining {
             return Err(Refusal::Draining);
         }
-        for (index, lane) in lanes.iter().enumerate() {
-            lane_of::<N>(*lane)?;
-            if lanes.iter().take(index).any(|earlier| earlier == lane) {
+        if lanes.is_empty() {
+            return Ok(0);
+        }
+        if let ([lane], [place, ..]) = (lanes, &mut *out) {
+            *place = self.submit(*lane, payload)?;
+            return Ok(1);
+        }
+        // A bit collision is conclusive for up to 64 lanes. For wider
+        // stages check the prefix on collisions only, in caller order.
+        let mut seen = 0_u64;
+        for (index, &lane) in lanes.iter().enumerate() {
+            lane_of::<N>(lane)?;
+            let bit = 1_u64 << (lane % 64);
+            if seen & bit != 0
+                && (N <= 64 || lanes.iter().take(index).any(|&earlier| earlier == lane))
+            {
                 return Err(Refusal::RepeatedLane);
             }
+            seen |= bit;
         }
         if out.len() < lanes.len() {
             return Err(Refusal::Undersized);
         }
         // A slot is held exactly while it holds a job, so the vacant slots
         // are the free capacity.
-        if lanes.len() > self.jobs.iter().filter(|job| job.is_none()).count() {
+        let vacant = self.jobs.iter().filter(|job| job.is_none());
+        if vacant.take(lanes.len()).count() < lanes.len() {
             return Err(Refusal::Full);
         }
         // Everything that can still refuse runs on a copy; the stage is
@@ -235,27 +260,37 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// in the scheduler: the lane being visited forfeits its unused turns, and
     /// a second `None` in a row changes nothing. No job changes.
     ///
-    /// The scheduler is handed each eligible lane's head and answers the one
-    /// it selected, so there is nothing to look up; a head that is the last
-    /// of its lane gives up the rest of the lane's burst inside the same
-    /// selection.
+    /// One pass over the slots builds the eligible heads. The scheduler
+    /// hands the chosen slot back, forfeiting the rest of its burst if it
+    /// was the lane's last queued job. O(C + N) time and O(N) scratch space.
     pub fn dispatch(&mut self, eligible: &[bool; N]) -> Option<Dispatch<T>> {
-        let heads: [Option<Head<T, N>>; N] = core::array::from_fn(|lane| {
-            // `lane` runs over `0..N`, the length of `eligible`; a miss
-            // would read as ineligible.
-            let job = self
-                .head(lane)
-                .filter(|_| eligible.get(lane).is_some_and(|on| *on))?;
-            Some(Head {
-                job,
-                last: !self.has_queued(lane, Some(job.key)),
-            })
-        });
-        let (lane, Head { job, .. }) = self.scheduler.select(&heads)?;
-        self.set_state(job.key, State::Running);
+        let mut heads: [Option<Head<'_, T>>; N] = [None; N];
+        for job in self.jobs.iter_mut().flatten() {
+            let lane = job.lane.get();
+            if job.state != State::Queued || !*eligible.get(lane)? {
+                continue;
+            }
+            // Reaped slots can be reused in any order. A second queued job
+            // makes this a non-final head whichever key was admitted first.
+            let head = heads.get_mut(lane)?;
+            if let Some(earlier) = head {
+                earlier.last = false;
+                if earlier.key < job.key {
+                    continue;
+                }
+            }
+            *head = Some(Head {
+                key: job.key,
+                payload: &job.payload,
+                state: Cell::from_mut(&mut job.state),
+                last: head.is_none(),
+            });
+        }
+        let (lane, head) = self.scheduler.select(&heads)?;
+        head.state.set(State::Running);
         Some(Dispatch::handed_out(
-            JobId(job.key),
-            job.payload,
+            JobId(head.key),
+            *head.payload,
             lane.get(),
         ))
     }
@@ -274,22 +309,24 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// [`Refusal::Stale`] for an id that names no held job, and
     /// [`Refusal::Concluded`] for a job that already completed.
     pub fn cancel(&mut self, id: JobId) -> Result<Cancellation, Refusal> {
-        let job = self.job(id)?;
+        let job = self.job_mut(id)?;
         match job.state {
             State::Queued => {
+                job.state = State::Cancelled;
+                let lane = job.lane;
                 // Its lane empties: it gives up the rest of a burst it is in
                 // the middle of. A lane not yet served this visit answers
                 // `Idle` and keeps its place.
-                if !self.has_queued(job.lane.get(), Some(job.key)) {
-                    match self.scheduler.deactivate(job.lane) {
+                let mut held = self.jobs.iter().flatten();
+                if !held.any(|job| job.lane == lane && job.state == State::Queued) {
+                    match self.scheduler.deactivate(lane) {
                         Deactivation::Deactivated | Deactivation::Idle => {}
                     }
                 }
-                self.set_state(job.key, State::Cancelled);
                 Ok(Cancellation::Cancelled)
             }
             State::Running => {
-                self.set_state(job.key, State::Cancelling);
+                job.state = State::Cancelling;
                 Ok(Cancellation::Cancelling)
             }
             State::Cancelling => Ok(Cancellation::AlreadyCancelling),
@@ -311,10 +348,10 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// [`Refusal::NotRunning`] for a job still queued, and
     /// [`Refusal::Concluded`] for a cancelled job.
     pub fn complete(&mut self, id: JobId) -> Result<Completion, Refusal> {
-        let job = self.job(id)?;
+        let job = self.job_mut(id)?;
         match job.state {
             State::Running | State::Cancelling => {
-                self.set_state(job.key, State::Complete);
+                job.state = State::Complete;
                 Ok(Completion::Completed)
             }
             State::Complete => Ok(Completion::AlreadyComplete),
@@ -335,10 +372,10 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// [`Refusal::NotCancelling`] for a queued or running job nobody asked to
     /// cancel, and [`Refusal::Concluded`] for a job that completed.
     pub fn confirm_cancel(&mut self, id: JobId) -> Result<Confirmation, Refusal> {
-        let job = self.job(id)?;
+        let job = self.job_mut(id)?;
         match job.state {
             State::Cancelling => {
-                self.set_state(job.key, State::Cancelled);
+                job.state = State::Cancelled;
                 Ok(Confirmation::Confirmed)
             }
             State::Cancelled => Ok(Confirmation::AlreadyCancelled),
@@ -356,7 +393,8 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
     /// A repeated `reap` is never honoured: the slot is free and the stage
     /// keeps no history, so the repeat is [`Refusal::Stale`].
     pub fn reap(&mut self, id: JobId) -> Result<Reaped<T>, Refusal> {
-        let job = self.job(id)?;
+        let slot = self.slot_mut(id)?;
+        let job = slot.as_ref().ok_or(Refusal::Stale)?;
         let terminal = match job.state {
             State::Complete => Terminal::Complete,
             State::Cancelled => Terminal::Cancelled,
@@ -364,12 +402,9 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
                 return Err(Refusal::NotTerminal);
             }
         };
-        for held in &mut self.jobs {
-            if held.is_some_and(|held| held.key == job.key) {
-                *held = None;
-            }
-        }
-        Ok(Reaped::new(job.payload, terminal))
+        let result = Reaped::new(job.payload, terminal);
+        *slot = None;
+        Ok(result)
     }
 
     /// Fan-in readiness of `ids`, to be asked before reaping any of them.
@@ -417,45 +452,31 @@ impl<T: Copy, const N: usize, const C: usize> Stage<T, N, C> {
         self.draining && self.is_empty()
     }
 
-    /// A copy of the job `id` names. An id this stage never issued is
-    /// refused before any slot is read.
-    fn job(&self, id: JobId) -> Result<Job<T, N>, Refusal> {
+    /// Reject ids this stage never issued before reading any slot.
+    fn position(&self, id: JobId) -> Result<usize, Refusal> {
         if !self.issuer.owns(id.0) {
             return Err(Refusal::Stale);
         }
         self.jobs
             .iter()
-            .flatten()
-            .find(|job| job.key == id.0)
-            .copied()
+            .position(|slot| slot.as_ref().is_some_and(|job| job.key == id.0))
             .ok_or(Refusal::Stale)
     }
 
-    /// Move the held job keyed `key` to `state`. Keys are unique, so this
-    /// writes at most one slot.
-    fn set_state(&mut self, key: u64, state: State) {
-        for job in self.jobs.iter_mut().flatten() {
-            if job.key == key {
-                job.state = state;
-            }
-        }
+    fn slot_mut(&mut self, id: JobId) -> Result<&mut Option<Job<T, N>>, Refusal> {
+        let index = self.position(id)?;
+        self.jobs.get_mut(index).ok_or(Refusal::Stale)
     }
 
-    /// A copy of the oldest job of `lane` waiting for dispatch.
-    fn head(&self, lane: usize) -> Option<Job<T, N>> {
+    fn job(&self, id: JobId) -> Result<&Job<T, N>, Refusal> {
         self.jobs
-            .iter()
-            .flatten()
-            .filter(|job| job.lane.get() == lane && job.state == State::Queued)
-            .min_by_key(|job| job.key)
-            .copied()
+            .get(self.position(id)?)
+            .and_then(Option::as_ref)
+            .ok_or(Refusal::Stale)
     }
 
-    /// Whether `lane` holds a job waiting for dispatch, other than `except`.
-    fn has_queued(&self, lane: usize, except: Option<u64>) -> bool {
-        self.jobs.iter().flatten().any(|job| {
-            job.lane.get() == lane && job.state == State::Queued && Some(job.key) != except
-        })
+    fn job_mut(&mut self, id: JobId) -> Result<&mut Job<T, N>, Refusal> {
+        self.slot_mut(id)?.as_mut().ok_or(Refusal::Stale)
     }
 }
 
@@ -470,15 +491,18 @@ impl<T, const N: usize> Job<T, N> {
     }
 }
 
-/// A lane's oldest queued job, as the scheduler reads it.
+/// A copyable view, not a copy of the descriptor. Only the selected head
+/// writes through its temporary borrow of the job's state.
 #[derive(Clone, Copy)]
-struct Head<T, const N: usize> {
-    job: Job<T, N>,
+struct Head<'a, T> {
+    key: u64,
+    payload: &'a T,
+    state: &'a Cell<State>,
     /// No other job of the lane is queued: dispatching this one empties it.
     last: bool,
 }
 
-impl<T: Copy, const N: usize> Ready for Head<T, N> {
+impl<T: Copy> Ready for Head<'_, T> {
     fn last(self) -> bool {
         self.last
     }

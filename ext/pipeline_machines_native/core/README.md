@@ -90,6 +90,8 @@ assert_eq!(stage.join(&ids), Err(Refusal::Stale));
   checked before the first job is admitted, and what can still refuse runs on
   a copy of the issuer, so there is no partial fan-out:
   a refusal leaves the stage and `out` untouched and consumes no id.
+  Single-job admission only searches for the first vacancy and writes that
+  slot after issuing the id. It does not copy the job array.
 - **Output buffer.** `fan_out(lanes, payload, out: &mut [JobId])` writes the
   first `lanes.len()` entries of `out` in lane order, leaves the rest
   untouched and returns the count; a shorter buffer is `Undersized`. Build it
@@ -104,6 +106,9 @@ assert_eq!(stage.join(&ids), Err(Refusal::Stale));
   begun can be given up: cancelling the only queued job of a lane the
   scheduler has not yet served this visit costs that lane neither its place
   nor its next burst.
+  Dispatch builds all eligible heads in one scan of the shared slots,
+  comparing admission keys rather than slot positions. It takes O(C + N)
+  time and O(N) temporary space independent of the descriptor size.
 - **Join is a query that can refuse.** `Join` holds only readiness; an id
   that names no held job, wherever it sits in the slice, is `Refusal::Stale`.
 - **Terminal states.** `reap` answers `Terminal::{Complete, Cancelled}`, the
