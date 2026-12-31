@@ -192,9 +192,9 @@ dependencies = [
 
 [[package]]
 name = "priority-machines"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4fe60b36f6dd77f7954cec7508b2a56ef13b845df99a95f76794602d89fe06d"
+checksum = "b02e6c55d7293f0f87b536d05099ac8b3c9de39ed83f517f444246e8cee534ce"
 
 [[package]]
 name = "proc-macro2"
