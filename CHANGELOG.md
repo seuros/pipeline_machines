@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.3](https://github.com/seuros/pipeline_machines/compare/pipeline_machines/v0.6.2...pipeline_machines/v0.6.3) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** raise the priority-machines floor to 0.7.2 ([3121e44](https://github.com/seuros/pipeline_machines/commit/3121e44b775600a1387de0d7244de9fe1ca71bb8))
+* **deps:** require magnus 0.10 and matryona-machines 0.8 ([c5011d5](https://github.com/seuros/pipeline_machines/commit/c5011d5ea565c1eab67f0869058a16deab95696c))
+
 ## [0.6.2](https://github.com/seuros/pipeline_machines/compare/pipeline_machines/v0.6.1...pipeline_machines/v0.6.2) (2026-12-28)
 
 
