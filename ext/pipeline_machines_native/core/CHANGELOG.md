@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/seuros/pipeline_machines/compare/pipeline-machines-v0.6.1...pipeline-machines-v0.6.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** require magnus 0.10 and matryona-machines 0.8 ([c5011d5](https://github.com/seuros/pipeline_machines/commit/c5011d5ea565c1eab67f0869058a16deab95696c))
+
 ## [0.6.1](https://github.com/seuros/pipeline_machines/compare/pipeline-machines-v0.6.0...pipeline-machines-v0.6.1) (2026-12-28)
 
 
